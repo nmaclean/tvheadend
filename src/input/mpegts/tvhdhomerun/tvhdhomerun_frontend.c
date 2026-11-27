@@ -126,7 +126,7 @@ tvhdhomerun_frontend_input_thread ( void *aux )
     return NULL;
   }
 
-  /* important: we need large rx buffers to accomodate the large amount of traffic */
+  /* important: we need large rx buffers to accommodate the large amount of traffic */
   if(setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, (char *) &rx_size, sizeof(rx_size)) < 0) {
     tvhwarn(LS_TVHDHOMERUN, "failed set socket rx buffer size, expect CC errors (%d)", errno);
   }
@@ -171,13 +171,9 @@ tvhdhomerun_frontend_input_thread ( void *aux )
 
   /* the poll set includes the sockfd and the pipe for IPC */
   efd = tvhpoll_create(2);
-  memset(ev, 0, sizeof(ev));
-  ev[0].events = TVHPOLL_IN;
-  ev[0].fd     = sockfd;
-  ev[0].ptr    = hfe;
-  ev[1].events = TVHPOLL_IN;
-  ev[1].fd     = hfe->hf_input_thread_pipe.rd;
-  ev[1].ptr    = &hfe->hf_input_thread_pipe;
+  tvhpoll_event(ev+0, sockfd, TVHPOLL_IN, hfe);
+  tvhpoll_event(ev+1, hfe->hf_input_thread_pipe.rd, TVHPOLL_IN,
+                &hfe->hf_input_thread_pipe);
 
   r = tvhpoll_add(efd, ev, 2);
   if(r < 0)
@@ -217,6 +213,7 @@ tvhdhomerun_frontend_input_thread ( void *aux )
   tvhdebug(LS_TVHDHOMERUN, "setting target to none");
   tvh_mutex_lock(&hfe->hf_hdhomerun_device_mutex);
   hdhomerun_device_set_tuner_target(hfe->hf_hdhomerun_tuner, "none");
+  hdhomerun_device_tuner_lockkey_release(hfe->hf_hdhomerun_tuner);
   tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
 
   sbuf_free(&sb);
@@ -268,17 +265,19 @@ tvhdhomerun_frontend_monitor_cb( void *aux )
       hfe->hf_locked = 1;
 
       /* Get CableCARD variables */
-      dvb_mux_t *lm = (dvb_mux_t *)mm;
-      struct hdhomerun_tuner_vstatus_t tuner_vstatus;
-      char *tuner_vstatus_str;
-      tvh_mutex_lock(&hfe->hf_hdhomerun_device_mutex);
-      res = hdhomerun_device_get_tuner_vstatus(hfe->hf_hdhomerun_tuner,
-        &tuner_vstatus_str, &tuner_vstatus);
-      tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
-      if (res < 1)
-        tvhwarn(LS_TVHDHOMERUN, "tuner_vstatus (%d)", res);
-      lm->lm_tuning.u.dmc_fe_cablecard.name = strdup(tuner_vstatus.name);
-      sscanf(strstr(tuner_status.channel, ":"), ":%u", &lm->lm_tuning.dmc_fe_freq);
+      if (hfe->hf_type == DVB_TYPE_CABLECARD) {
+        dvb_mux_t *lm = (dvb_mux_t *)mm;
+        struct hdhomerun_tuner_vstatus_t tuner_vstatus;
+        char *tuner_vstatus_str;
+        tvh_mutex_lock(&hfe->hf_hdhomerun_device_mutex);
+        res = hdhomerun_device_get_tuner_vstatus(hfe->hf_hdhomerun_tuner,
+                                                 &tuner_vstatus_str, &tuner_vstatus);
+        tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
+        if (res < 1)
+          tvhwarn(LS_TVHDHOMERUN, "tuner_vstatus (%d)", res);
+        lm->lm_tuning.u.dmc_fe_cablecard.name = strdup(tuner_vstatus.name);
+        sscanf(strstr(tuner_status.channel, ":"), ":%u", &lm->lm_tuning.dmc_fe_freq);
+      }
 
       /* start input thread */
       tvh_pipe(O_NONBLOCK, &hfe->hf_input_thread_pipe);
@@ -330,61 +329,6 @@ tvhdhomerun_frontend_monitor_cb( void *aux )
   }
 }
 
-static void tvhdhomerun_device_open_pid(tvhdhomerun_frontend_t *hfe, int pid) {
-  char *pfilter;
-  char buf[1024];
-  int res;
-
-  if (hfe->hf_type == DVB_TYPE_CABLECARD)
-    return;
-
-  /* a full mux subscription should specificly set the filter */
-  if (pid == MPEGTS_FULLMUX_PID) {
-    tvhdebug(LS_TVHDHOMERUN, "setting PID filter full mux");
-    tvh_mutex_lock(&hfe->hf_hdhomerun_device_mutex);
-    res = hdhomerun_device_set_tuner_filter(hfe->hf_hdhomerun_tuner, "0x0000-0x1FFF");
-    tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
-    if(res < 1)
-      tvherror(LS_TVHDHOMERUN, "failed to set_tuner_filter to 0x0000 - 0x1FFF");
-    return;
-  }
-
-  /* get the current filter */
-  tvh_mutex_lock(&hfe->hf_hdhomerun_device_mutex);
-  res = hdhomerun_device_get_tuner_filter(hfe->hf_hdhomerun_tuner, &pfilter);
-  tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
-  if(res < 1) {
-      tvherror(LS_TVHDHOMERUN, "failed to get_tuner_filter: %d", res);
-      return;
-  }
-
-  tvhdebug(LS_TVHDHOMERUN, "current pfilter: %s", pfilter);
-
-  /* make sure the pid maps to a max of 0x1FFF, API will reject the call otherwise */
-  if(pid > 0x1FFF) {
-    tvherror(LS_TVHDHOMERUN, "pid %d is too large, masking to API maximum of 0x1FFF", pid);
-    pid = (pid & 0x1FFF);
-  }
-
-  memset(buf, 0x00, sizeof(buf));
-  snprintf(buf, sizeof(buf), "0x%04x", pid);
-
-  if(strncmp(pfilter, buf, strlen(buf)) != 0) {
-    memset(buf, 0x00, sizeof(buf));
-    snprintf(buf, sizeof(buf), "%s 0x%04x", pfilter, pid);
-    tvhdebug(LS_TVHDHOMERUN, "setting pfilter to: %s", buf);
-
-    tvh_mutex_lock(&hfe->hf_hdhomerun_device_mutex);
-    res = hdhomerun_device_set_tuner_filter(hfe->hf_hdhomerun_tuner, buf);
-    tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
-    if(res < 1)
-      tvherror(LS_TVHDHOMERUN, "failed to set_tuner_filter: %d", res);
-  } else {
-    //tvhdebug(LS_TVHDHOMERUN, "pid 0x%x already present in pfilter", pid);
-    return;
-  }
-}
-
 static int tvhdhomerun_frontend_tune(tvhdhomerun_frontend_t *hfe, mpegts_mux_instance_t *mmi)
 {
   hfe->hf_status          = SIGNAL_NONE;
@@ -394,7 +338,7 @@ static int tvhdhomerun_frontend_tune(tvhdhomerun_frontend_t *hfe, mpegts_mux_ins
   uint32_t symbol_rate = 0;
   uint8_t bandwidth = 0;
   int res;
-  char *perror;
+  char *perror = NULL;
 
   /* resolve the modulation type */
   switch (dmc->dmc_fe_type) {
@@ -464,22 +408,28 @@ static int tvhdhomerun_frontend_tune(tvhdhomerun_frontend_t *hfe, mpegts_mux_ins
   tvhinfo(LS_TVHDHOMERUN, "tuning to %s", channel_buf);
 
   tvh_mutex_lock(&hfe->hf_hdhomerun_device_mutex);
+  
   res = hdhomerun_device_tuner_lockkey_request(hfe->hf_hdhomerun_tuner, &perror);
   if(res < 1) {
     tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
-    tvherror(LS_TVHDHOMERUN, "failed to acquire lockkey: %s", perror);
+    tvherror(LS_TVHDHOMERUN, "failed to acquire lockkey: %s", perror ? perror : "communication error");
     return SM_CODE_TUNING_FAILED;
   }
+  
   if (hfe->hf_type == DVB_TYPE_CABLECARD)
     res = hdhomerun_device_set_tuner_vchannel(hfe->hf_hdhomerun_tuner, channel_buf);
   else
     res = hdhomerun_device_set_tuner_channel(hfe->hf_hdhomerun_tuner, channel_buf);
-  tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
+
   if(res < 1) {
+    hdhomerun_device_tuner_lockkey_release(hfe->hf_hdhomerun_tuner);
+    tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
     tvherror(LS_TVHDHOMERUN, "failed to tune to %s", channel_buf);
     return SM_CODE_TUNING_FAILED;
   }
 
+  tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
+  
   hfe->hf_status = SIGNAL_NONE;
 
   /* start the monitoring */
@@ -536,13 +486,33 @@ tvhdhomerun_frontend_stop_mux
     tvhtrace(LS_TVHDHOMERUN, "%s - input thread stopped", buf1);
   }
 
+  tvh_mutex_lock(&hfe->hf_hdhomerun_device_mutex);
+  hdhomerun_device_set_tuner_target(hfe->hf_hdhomerun_tuner, "none");
   hdhomerun_device_tuner_lockkey_release(hfe->hf_hdhomerun_tuner);
+  tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
 
   hfe->hf_locked = 0;
   hfe->hf_status = 0;
   hfe->hf_ready = 0;
 
   mtimer_arm_rel(&hfe->hf_monitor_timer, tvhdhomerun_frontend_monitor_cb, hfe, sec2mono(2));
+}
+
+static void tvhdhomerun_frontend_update_pids_appendPidRange(int a, int b, int *firstDelimiter, char **pBuffer, const char **endBuffer )
+ /* A helper function that writes a range of pids to the 'buffer'.  This function is called more than once from tvhdhomerun_frontend_update_pids. */
+{
+  if(*firstDelimiter) /* Don't bother printing a space before the first range of pids. */
+     *firstDelimiter = 0;  /* Set this to false the first time. */
+  else {
+    if(*pBuffer < *endBuffer) /* Check if 'buffer' is full. */
+      *pBuffer += snprintf(*pBuffer, *endBuffer-*pBuffer, " "); /* After the first range, separate pid ranges by a space. */
+  }
+  if(*pBuffer < *endBuffer) { /* Check if 'buffer' is full. */
+    if(a == b)
+      *pBuffer += snprintf(*pBuffer, *endBuffer-*pBuffer, "0x%04x", a); /* First and last pid in a range are the same, then that one pid is appended. */
+    else
+      *pBuffer += snprintf(*pBuffer, *endBuffer-*pBuffer, "0x%04x-0x%04x", a, b); /* Append a range of pids to 'buffer'. */
+  }
 }
 
 static void tvhdhomerun_frontend_update_pids( mpegts_input_t *mi, mpegts_mux_t *mm )
@@ -552,8 +522,14 @@ static void tvhdhomerun_frontend_update_pids( mpegts_input_t *mi, mpegts_mux_t *
   mpegts_pid_t *mp;
   mpegts_pid_sub_t *mps;
   int i;
+  int res;
 
-  //tvhdebug(LS_TVHDHOMERUN, "Update pids\n");
+  /* The length of the buffer for list of hdhomerun formatted list of pids. MUST BE GREATER THAN 14! */
+  const unsigned int bufferSize = 1024;
+
+  /* Temporary storage for preparing the list of pid ranges to send to the hdhomerun device by the set filter command.
+   * (hdhomerun's filter format example: "0x0000-0x0001 0x0030-0x0031 0x0034-0x0036 0x00a0-0x00a1 0x00a4-0x00a5 0x1ffb") */
+  char buffer[bufferSize];
 
   mpegts_pid_init(&pids);
   RB_FOREACH(mp, &mm->mm_pids, mp_link) {
@@ -566,10 +542,71 @@ static void tvhdhomerun_frontend_update_pids( mpegts_input_t *mi, mpegts_mux_t *
   }
 
   mpegts_pid_weighted(&wpids, &pids, 128 /* max? */, MPS_WEIGHT_ALLLIMIT);
-  for (i = 0; i < wpids.count; i++)
-    tvhdhomerun_device_open_pid(hfe, wpids.pids[i].pid);
-  if (wpids.all)
-    tvhdhomerun_device_open_pid(hfe, MPEGTS_FULLMUX_PID);
+  if (hfe->hf_type == DVB_TYPE_CABLECARD)
+    return;
+
+  buffer[0] = '\0'; /* Initialize buffer to handle the case where no pids are requested. */
+
+  /* Check if the turn-on-all-pids flag is set.  If so, ask the hdhomerun to send all pids ("0x0000-0x1fff").  */
+  if(wpids.all) {
+      tvhdebug(LS_TVHDHOMERUN, "setting PID filter full mux");
+      snprintf(buffer, bufferSize, "0x0000-0x1fff");
+  }
+  /* Otherwise, if we have any pids, proceed to find consecutive runs of pids to group them into a list of ranges. */
+  else {
+    if(wpids.count > 0) {
+
+      /* 'begin' is the first pid in a consecutive run of pids.
+       * 'prev' is the previous pid while walking the list of pids and
+       * 'curr' is the current pid. */
+      int begin, prev, curr;
+
+      const char *endBuffer = buffer + bufferSize; /* Have the address after the end of buffer on hand to help avoid writing past the buffer. */
+      char *pBuffer = buffer; /* Move this pointer through the buffer as we write formatted pids. */
+      int firstDelimiter = -1; /* Set this to 'true' so that we can skip writing the first delimiter/space. */
+
+      /* Walk the list of pids and keep track of runs of consecutive pids. Setup the state for the first pid. */
+      for (i = 1, prev = begin = wpids.pids[0].pid; i < wpids.count; i++) {
+
+        curr = wpids.pids[i].pid;
+        /* make sure the pid maps to a max of 0x1FFF, API will reject the call otherwise */
+        if(curr > 0x1FFF) {
+          tvherror(LS_TVHDHOMERUN, "pid %d is too large, masking to API maximum of 0x1FFF", curr);
+          curr = (curr & 0x1FFF);
+        }
+
+        /* Check to see if there is a break in a run of consecutive pids. */
+        if(prev + 1 != curr) {
+          /* If the current pid is NOT +1 more than the previous pid, then this is the end of a range of pids.
+           * Write out this range of consecutive pids. */
+          tvhdhomerun_frontend_update_pids_appendPidRange(begin, prev, &firstDelimiter, &pBuffer, &endBuffer);
+
+          /* Also, this is the start of a new range of pids.  Set 'begin' to the beginning of the next range. */
+          begin = curr;
+        }
+        prev = curr;  /* At bottom of the loop, current pid is now the previous pid. */
+        if(pBuffer >= endBuffer)  /* We have reached the end of the 'buffer', no need to continue walking through the list. */
+          break;
+      }
+      /* We are at the end of the list of pids, write the final range of consecutive pids to the 'buffer'. */
+      tvhdhomerun_frontend_update_pids_appendPidRange(begin, prev, &firstDelimiter, &pBuffer, &endBuffer);
+
+      if(pBuffer >= endBuffer) { /* We could not fit the list of ranges of pids into the 'buffer' and have an incomplete/mangled 'buffer'
+                                * so as a backup, we will request all pids except NULL packets (0x1fff). */
+        tvhdebug(LS_TVHDHOMERUN, "pfilter list is too big for buffer[%d] = \"%s\"(truncated)", bufferSize, buffer);
+        snprintf(buffer, bufferSize, "0x0000-0x1ffe");
+      }
+    }
+  }
+  tvhdebug(LS_TVHDHOMERUN, "setting pfilter to: %s", buffer);
+
+  tvh_mutex_lock(&hfe->hf_hdhomerun_device_mutex);
+  /* Send the specially formatted list of pid ranges to the hdhomerun device. */
+  res = hdhomerun_device_set_tuner_filter(hfe->hf_hdhomerun_tuner, buffer);
+  tvh_mutex_unlock(&hfe->hf_hdhomerun_device_mutex);
+  if(res < 1)
+    tvherror(LS_TVHDHOMERUN, "failed to set_tuner_filter: %d", res);
+
   mpegts_pid_done(&wpids);
   mpegts_pid_done(&pids);
 }
@@ -674,6 +711,16 @@ const idclass_t tvhdhomerun_frontend_cablecard_class =
   }
 };
 
+const idclass_t tvhdhomerun_frontend_isdbt_class =
+{
+  .ic_super      = &tvhdhomerun_frontend_class,
+  .ic_class      = "tvhdhomerun_frontend_isdbt",
+  .ic_caption    = N_("HDHomeRun ISDB-T frontend"),
+  .ic_properties = (const property_t[]){
+    {}
+  }
+};
+
 static mpegts_network_t *
 tvhdhomerun_frontend_wizard_network ( tvhdhomerun_frontend_t *hfe )
 {
@@ -703,7 +750,7 @@ tvhdhomerun_frontend_wizard_set( tvh_input_t *ti, htsmsg_t *conf, const char *la
 
   mn = tvhdhomerun_frontend_wizard_network(hfe);
   mpegts_network_wizard_create(ntype, &nlist, lang);
-  if (ntype && (mn == NULL || mn->mn_wizard)) {
+  if (nlist && ntype && (mn == NULL || mn->mn_wizard)) {
     htsmsg_add_str(nlist, NULL, ntype);
     mpegts_input_set_networks((mpegts_input_t *)hfe, nlist);
     htsmsg_destroy(nlist);
@@ -764,6 +811,8 @@ tvhdhomerun_frontend_create(tvhdhomerun_device_t *hd, struct hdhomerun_discover_
     idc = &tvhdhomerun_frontend_atsc_c_class;
   else if (type == DVB_TYPE_CABLECARD)
     idc = &tvhdhomerun_frontend_cablecard_class;
+  else if (type == DVB_TYPE_ISDB_T)
+    idc = &tvhdhomerun_frontend_isdbt_class;
   else {
     tvherror(LS_TVHDHOMERUN, "unknown FE type %d", type);
     return NULL;

@@ -123,7 +123,7 @@ int tvh__mutex_trylock(tvh_mutex_t *mutex, const char *filename, int lineno);
 #define tvh_mutex_trylock(_mutex)				\
  ({								\
     tvh_thread_debug == 0 ?					\
-      pthread_mutex_lock(&(_mutex)->mutex) :			\
+      pthread_mutex_trylock(&(_mutex)->mutex) :			\
       tvh__mutex_trylock((_mutex), __FILE__, __LINE__);		\
  })
 int tvh__mutex_unlock(tvh_mutex_t *mutex);
@@ -155,6 +155,8 @@ int tvh_cond_signal(tvh_cond_t *cond, int broadcast);
 int tvh_cond_wait(tvh_cond_t *cond, tvh_mutex_t *mutex);
 int tvh_cond_timedwait(tvh_cond_t *cond, tvh_mutex_t *mutex, int64_t clock);
 int tvh_cond_timedwait_ts(tvh_cond_t *cond, tvh_mutex_t *mutex, struct timespec *ts);
+
+int tvh_signal(int signal, void (*handler) (int));
 
 #ifndef TVH_THREAD_C
 #define pthread_cond    __do_not_use_pthread_cond

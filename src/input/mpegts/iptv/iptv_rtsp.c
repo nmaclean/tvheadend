@@ -18,6 +18,7 @@
  */
 
 #include "tvheadend.h"
+#include "config.h"
 #include "iptv_private.h"
 #include "iptv_rtcp.h"
 #include "http.h"
@@ -27,12 +28,14 @@
 
 typedef struct {
   http_client_t *hc;
-  udp_multirecv_t um;
   char *path;
   char *query;
   mtimer_t alive_timer;
   int play;
-  iptv_rtcp_info_t * rtcp_info;
+  time_t start_position;
+  time_t range_start;
+  time_t range_end;
+  time_t position;
 } rtsp_priv_t;
 
 /*
@@ -56,7 +59,10 @@ iptv_rtsp_alive_cb ( void *aux )
     rtsp_get_parameter(rp->hc, "position");
   else if(rp->hc->hc_rtsp_keep_alive_cmd == RTSP_CMD_OPTIONS)
     rtsp_send(rp->hc, RTSP_CMD_OPTIONS, rp->path, rp->query, NULL);
-  else
+  else if(rp->hc->hc_rtsp_keep_alive_cmd == RTSP_CMD_DESCRIBE) {
+    rtsp_send(rp->hc, RTSP_CMD_DESCRIBE, rp->path, rp->query, NULL);
+    rtsp_get_parameter(rp->hc, "position");
+  } else
     return;
   mtimer_arm_rel(&rp->alive_timer, iptv_rtsp_alive_cb, im,
                  sec2mono(MAX(1, (rp->hc->hc_rtp_timeout / 2) - 1)));
@@ -71,6 +77,7 @@ iptv_rtsp_header ( http_client_t *hc )
   iptv_mux_t *im = hc->hc_aux;
   rtsp_priv_t *rp;
   int r;
+  char *p;
 
   if (im == NULL) {
     /* teardown (or teardown timeout) */
@@ -89,17 +96,57 @@ iptv_rtsp_header ( http_client_t *hc )
     return 0;
   }
 
-  if (hc->hc_code != HTTP_STATUS_OK) {
+  if (hc->hc_cmd != RTSP_CMD_DESCRIBE && hc->hc_code != HTTP_STATUS_OK) {
     tvherror(LS_IPTV, "invalid error code %d for '%s'", hc->hc_code, im->mm_iptv_url_raw);
     return 0;
   }
 
+  if (hc->hc_cmd == RTSP_CMD_DESCRIBE && hc->hc_code != HTTP_STATUS_OK &&
+      !(hc->hc_code == HTTP_STATUS_MOVED ||
+      hc->hc_code == HTTP_STATUS_FOUND ||
+      hc->hc_code == HTTP_STATUS_SEE_OTHER ||
+      hc->hc_code == HTTP_STATUS_NOT_MODIFIED)) {
+    tvherror(LS_IPTV, "DESCRIBE request returned an invalid error code (%d) for '%s', "
+             "fall back to GET_PARAMETER in keep alive loop.", hc->hc_code, im->mm_iptv_url_raw);
+    hc->hc_rtsp_keep_alive_cmd = RTSP_CMD_GET_PARAMETER;
+    return 0;
+  }
+
   rp = im->im_data;
+  if(rp == NULL)
+    return 0;
 
   switch (hc->hc_cmd) {
+  case RTSP_CMD_DESCRIBE:
+    if (rp->play) {
+      // Already active, most probably a keep-alive response
+      break;
+    }
+    if (hc->hc_code == HTTP_STATUS_MOVED ||
+        hc->hc_code == HTTP_STATUS_FOUND ||
+        hc->hc_code == HTTP_STATUS_SEE_OTHER ||
+        hc->hc_code == HTTP_STATUS_NOT_MODIFIED) {
+      // Redirect from RTSP server
+      if (!hc->hc_handle_location) {
+        tvherror(LS_IPTV, "received code %d from RTSP server but redirects disabled '%s'",
+            hc->hc_code, im->mm_iptv_url_raw);
+        return -1;
+      }
+      p = http_arg_get(&hc->hc_args, "Location");
+      if (p == NULL) {
+        tvherror(LS_IPTV, "received code %d from RTSP server but no new location given for '%s'",
+            hc->hc_code, im->mm_iptv_url_raw);
+        return -1;
+      }
+      tvhinfo(LS_IPTV, "received new location from RTSP server (code: %d) '%s' was '%s'",
+          hc->hc_code, p, im->mm_iptv_url_raw);
+    }
+    break;
   case RTSP_CMD_SETUP:
     r = rtsp_setup_decode(hc, 0);
     if (r >= 0) {
+      if(hc->hc_rtp_timeout > 20)
+        hc->hc_rtp_timeout = 20;
       rtsp_play(hc, rp->path, rp->query);
       rp->play = 1;
     }
@@ -107,9 +154,25 @@ iptv_rtsp_header ( http_client_t *hc )
   case RTSP_CMD_PLAY:
     // Now let's set peer port for RTCP
     // Use the HTTP host for sending RTCP reports, NOT the hc_rtp_dest (which is where the stream is sent)
-    if (udp_connect(rp->rtcp_info->connection, "rtcp", hc->hc_host, hc->hc_rtcp_server_port)) {
-        tvhwarn(LS_RTSP, "Can't connect to remote, RTCP receiver reports won't be sent");
+    if (im->mm_iptv_ret_url) {
+      if (rtcp_connect(&im->im_rtcp_info, im->mm_iptv_ret_url, NULL, 0,
+          im->mm_iptv_interface, im->mm_nicename) == 0) {
+        im->im_use_retransmission = 1;
+      }
+    } else if (rtcp_connect(&im->im_rtcp_info, NULL, hc->hc_host,
+        hc->hc_rtcp_server_port, im->mm_iptv_interface, im->mm_nicename) == 0) {
+      im->im_use_retransmission = 1;
     }
+    if (rtsp_play_decode(hc) == 0) {
+      if (rp->start_position == 0)
+        rp->position = rp->start_position = hc->hc_rtsp_stream_start;
+      else {
+        rp->position = hc->hc_rtsp_stream_start;
+        tvhdebug(LS_IPTV, "rtsp: position update: %" PRItime_t,
+            hc->hc_rtsp_stream_start);
+      }
+    } else
+      rp->position = rp->start_position = time(NULL);
     hc->hc_cmd = HTTP_CMD_NONE;
     tvh_mutex_lock(&global_lock);
     if (im->mm_active)
@@ -132,14 +195,61 @@ static int
 iptv_rtsp_data
   ( http_client_t *hc, void *buf, size_t len )
 {
+  rtsp_priv_t *rp;
   iptv_mux_t *im = hc->hc_aux;
+  int r;
 
   if (im == NULL)
     return 0;
 
-  if (len > 0)
-    tvherror(LS_IPTV, "unknown data %zd received for '%s'", len, im->mm_iptv_url_raw);
+  if (hc->hc_code != HTTP_STATUS_OK)
+    return 0;
 
+  rp = (rtsp_priv_t*) im->im_data;
+
+  switch (hc->hc_cmd) {
+  case RTSP_CMD_DESCRIBE:
+    if (rp == NULL)
+      break;
+    if (rtsp_describe_decode(hc, buf, len) >= 0) {
+      if(rp->range_start == 0)
+        rp->range_start = hc->hc_rtsp_range_start;
+      rp->range_end = hc->hc_rtsp_range_end;
+      tvhdebug(LS_IPTV, "rtsp: buffer update, start: %" PRItime_t ", end: %" PRItime_t,
+          rp->range_start, rp->range_end);
+    }
+    if(rp->play) {
+      // Already active, most probably a keep-alive response
+      break;
+    }
+    r = rtsp_setup(hc, rp->path, rp->query, NULL,
+                   ntohs(IP_PORT(im->mm_iptv_connection->ip)),
+                   ntohs(IP_PORT(im->im_rtcp_info.connection->ip)));
+    if (r < 0) {
+      udp_close(im->im_rtcp_info.connection);
+      udp_close(im->mm_iptv_connection);
+      http_client_close(hc);
+      return -1;
+    }
+    udp_multirecv_init(&im->im_um, IPTV_PKTS, IPTV_PKT_PAYLOAD);
+    udp_multirecv_init(&im->im_rtcp_info.um, IPTV_PKTS, IPTV_PKT_PAYLOAD);
+    sbuf_alloc_(&im->im_temp_buffer, IPTV_BUF_SIZE);
+    break;
+  case RTSP_CMD_GET_PARAMETER:
+    if (rp == NULL)
+      break;
+    // Generic position update
+    if (strncmp(buf, "position", 8) == 0) {
+      rp->position = strtoumax(buf + 10, NULL, 10);
+      tvhdebug(LS_IPTV, "rtsp: position update: %" PRItime_t, rp->position);
+    }
+    break;
+  default:
+    if (len > 0) {
+      tvherror(LS_IPTV, "unknown data %zd received for '%s':\n%s", len,
+          im->mm_iptv_url_raw, (char* )buf);
+    }
+  }
   return 0;
 }
 
@@ -154,6 +264,8 @@ iptv_rtsp_start
   http_client_t *hc;
   udp_connection_t *rtp, *rtcp;
   int r;
+  int rtp_port;
+  int max_rtp_port;
 
   if (!(hc = http_client_connect(im, RTSP_VERSION_1_0, u->scheme,
                                  u->host, u->port, NULL)))
@@ -163,45 +275,60 @@ iptv_rtsp_start
     hc->hc_rtsp_user = strdup(u->user);
   if (u->pass)
     hc->hc_rtsp_pass = strdup(u->pass);
+  
+  rtp_port = config.rtsp_udp_min_port;
+  max_rtp_port = config.rtsp_udp_max_port;
 
-  if (udp_bind_double(&rtp, &rtcp,
-                      LS_IPTV, "rtp", "rtcp",
-                      NULL, 0, NULL,
-                      128*1024, 16384, 4*1024, 4*1024) < 0) {
+  if (!max_rtp_port) {
+    rtp_port = 0;
+  }
+
+  if (rtp_port > max_rtp_port)
+  {
+    tvherror(LS_IPTV, "UDP minimum port is set higher than the UDP maximum port");
     http_client_close(hc);
     return SM_CODE_TUNING_FAILED;
+  }
+
+  while (udp_bind_double(&rtp, &rtcp,
+                          LS_IPTV, "rtp", "rtcp",
+                          NULL, rtp_port, NULL,
+                          128 * 1024, 16384, 4 * 1024, 4 * 1024, 1) < 0)
+  {
+    if (!rtp_port) {
+      tvherror(LS_IPTV, "could not bind a random UDP port for RTP");
+      http_client_close(hc);
+      return SM_CODE_TUNING_FAILED;
+    } else if (max_rtp_port && rtp_port >= max_rtp_port - 2) {
+      tvherror(LS_IPTV, "all the UDP ports allocated are used, please reduce the number of simultaneous IPTV streams or increase the number of ports in the global settings");
+      http_client_close(hc);
+      return SM_CODE_TUNING_FAILED;
+    }
+    rtp_port += 2;
   }
 
   hc->hc_hdr_received        = iptv_rtsp_header;
   hc->hc_data_received       = iptv_rtsp_data;
   hc->hc_handle_location     = 1;                      /* allow redirects */
-  hc->hc_rtsp_keep_alive_cmd = RTSP_CMD_GET_PARAMETER; /* start keep alive loop with GET_PARAMETER */
+  hc->hc_rtsp_keep_alive_cmd = RTSP_CMD_DESCRIBE;      /* start keep alive loop with DESCRIBE */
   http_client_register(hc);                            /* register to the HTTP thread */
-  r = rtsp_setup(hc, u->path, u->query, NULL,
-                 ntohs(IP_PORT(rtp->ip)),
-                 ntohs(IP_PORT(rtcp->ip)));
+  r = rtsp_describe(hc, u->path, u->query);
   if (r < 0) {
-    udp_close(rtcp);
-    udp_close(rtp);
-    http_client_close(hc);
+    tvherror(LS_IPTV, "rtsp: DESCRIBE failed");
     return SM_CODE_TUNING_FAILED;
   }
-
   rp = calloc(1, sizeof(*rp));
-  rp->rtcp_info = calloc(1, sizeof(iptv_rtcp_info_t));
-  rtcp_init(rp->rtcp_info);
-  rp->rtcp_info->connection = rtcp;
   rp->hc = hc;
-  udp_multirecv_init(&rp->um, IPTV_PKTS, IPTV_PKT_PAYLOAD);
   rp->path = strdup(u->path ?: "");
   rp->query = strdup(u->query ?: "");
 
+  rtcp_init(&im->im_rtcp_info);
   im->im_data = rp;
   im->mm_iptv_fd = rtp->fd;
   im->mm_iptv_connection = rtp;
-  im->mm_iptv_fd2 = rtcp->fd;
-  im->mm_iptv_connection2 = rtcp;
-
+  im->im_rtcp_info.connection_fd = rtcp->fd;
+  im->im_rtcp_info.connection = rtcp;
+  im->mm_iptv_rtp_seq = -1;
   return 0;
 }
 
@@ -227,13 +354,13 @@ iptv_rtsp_stop
     rtsp_teardown(rp->hc, rp->path, "");
   tvh_mutex_unlock(&iptv_lock);
   mtimer_disarm(&rp->alive_timer);
-  udp_multirecv_free(&rp->um);
+  udp_multirecv_free(&im->im_um);
+  udp_multirecv_free(&im->im_rtcp_info.um);
   if (!play)
     http_client_close(rp->hc);
   free(rp->path);
   free(rp->query);
-  rtcp_destroy(rp->rtcp_info);
-  free(rp->rtcp_info);
+  rtcp_destroy(&im->im_rtcp_info);
   free(rp);
   tvh_mutex_lock(&iptv_lock);
 }
@@ -241,8 +368,7 @@ iptv_rtsp_stop
 static void
 iptv_rtp_header_callback ( iptv_mux_t *im, uint8_t *rtp, int len )
 {
-  rtsp_priv_t *rp = im->im_data;
-  iptv_rtcp_info_t *rtcp_info = rp->rtcp_info;
+  rtcp_t *rtcp_info = &im->im_rtcp_info;
   ssize_t hlen;
 
   /* Basic headers checks */
@@ -270,17 +396,16 @@ iptv_rtp_header_callback ( iptv_mux_t *im, uint8_t *rtp, int len )
 static ssize_t
 iptv_rtsp_read ( iptv_input_t *mi, iptv_mux_t *im )
 {
-  rtsp_priv_t *rp = im->im_data;
-  udp_multirecv_t *um = &rp->um;
   ssize_t r;
-  uint8_t buf[1500];
-
-  /* RTCP - ignore all incoming packets for now */
-  do {
-    r = recv(im->mm_iptv_fd2, buf, sizeof(buf), MSG_DONTWAIT);
-  } while (r > 0);
-
-  r = iptv_rtp_read(im, um, iptv_rtp_header_callback);
+  if (im->mm_iptv_send_reports) {
+    uint8_t buf[1500];
+    /* RTCP - ignore all incoming packets for now */
+    do {
+      r = recv(im->im_rtcp_info.connection_fd, buf, sizeof(buf), MSG_DONTWAIT);
+    } while (r > 0);
+    r = iptv_rtp_read(im, iptv_rtp_header_callback);
+  } else
+    r = iptv_rtp_read(im, NULL);
   if (r < 0 && ERRNO_AGAIN(errno))
     r = 0;
   return r;
@@ -289,7 +414,6 @@ iptv_rtsp_read ( iptv_input_t *mi, iptv_mux_t *im )
 /*
  * Initialise RTSP handler
  */
-
 void
 iptv_rtsp_init ( void )
 {

@@ -55,7 +55,10 @@ api_idnode_flist_conf( htsmsg_t *args, const char *name )
 static struct strtab filtcmptab[] = {
   { "gt", IC_GT },
   { "lt", IC_LT },
-  { "eq", IC_EQ }
+  { "eq", IC_EQ },
+  { "ge", IC_GE },
+  { "le", IC_LE },
+  { "ne", IC_NE }
 };
 
 static void
@@ -264,7 +267,7 @@ api_idnode_load
   meta = htsmsg_get_s32_or_default(args, "meta", 0);
   grid = htsmsg_get_s32_or_default(args, "grid", 0);
   if (grid > 0 && meta > 0)
-    return -EINVAL;
+    return EINVAL;
 
   flist = api_idnode_flist_conf(args, "list");
 
@@ -643,8 +646,11 @@ api_idnode_handler
           continue;
         }
         handler(perm, in);
-        if (!destroyed)
-          idnode_perm_unset(in);
+        if (!destroyed) {
+          in = idnode_find(uuid, idc, domain);
+          if (in)
+            idnode_perm_unset(in);
+        }
         cnt++;
       }
       tvh_mutex_unlock(&global_lock);
@@ -669,8 +675,11 @@ api_idnode_handler
         err = EPERM;
       } else {
         handler(perm, in);
-        if (!destroyed)
-          idnode_perm_unset(in);
+        if (!destroyed) {
+          in = idnode_find(uuid, idc, NULL);
+          if (in)
+            idnode_perm_unset(in);
+        }
       }
       htsmsg_destroy(msg);
     }
@@ -741,19 +750,21 @@ api_idnode_create_list( htsmsg_t **resp, htsmsg_t *list )
   htsmsg_add_msg(*resp, "uuid", list);
 }
 
+#define ACCESS_IDNODE (ACCESS_ANONYMOUS | ACCESS_NO_EMPTY_ARGS)
+
 void api_idnode_init ( void )
 {
   /*
    * note: permissions are verified using idnode_perm() calls
    */
   static api_hook_t ah[] = {
-    { "idnode/load",     ACCESS_ANONYMOUS, api_idnode_load,     NULL },
-    { "idnode/save",     ACCESS_ANONYMOUS, api_idnode_save,     NULL },
-    { "idnode/tree",     ACCESS_ANONYMOUS, api_idnode_tree,     NULL },
-    { "idnode/class",    ACCESS_ANONYMOUS, api_idnode_class,    NULL },
-    { "idnode/delete",   ACCESS_ANONYMOUS, api_idnode_delete,   NULL },
-    { "idnode/moveup",   ACCESS_ANONYMOUS, api_idnode_moveup,   NULL },
-    { "idnode/movedown", ACCESS_ANONYMOUS, api_idnode_movedown, NULL },
+    { "idnode/load",     ACCESS_IDNODE, api_idnode_load,     NULL },
+    { "idnode/save",     ACCESS_IDNODE, api_idnode_save,     NULL },
+    { "idnode/tree",     ACCESS_IDNODE, api_idnode_tree,     NULL },
+    { "idnode/class",    ACCESS_IDNODE, api_idnode_class,    NULL },
+    { "idnode/delete",   ACCESS_IDNODE, api_idnode_delete,   NULL },
+    { "idnode/moveup",   ACCESS_IDNODE, api_idnode_moveup,   NULL },
+    { "idnode/movedown", ACCESS_IDNODE, api_idnode_movedown, NULL },
     { NULL },
   };
 

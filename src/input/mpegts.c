@@ -1,5 +1,5 @@
 /*
- *  TVheadend
+ *  Tvheadend
  *  Copyright (C) 2013 Adam Sutton
  *
  *  This program is free software: you can redistribute it and/or modify
@@ -19,6 +19,8 @@
 #include "input.h"
 #include "mpegts/fastscan.h"
 #include "memoryinfo.h"
+
+struct mpegts_listeners mpegts_listeners;
 
 extern memoryinfo_t mpegts_input_queue_memoryinfo;
 extern memoryinfo_t mpegts_input_table_memoryinfo;

@@ -353,14 +353,49 @@ htsbuf_append_and_escape_xml(htsbuf_queue_t *hq, const char *s)
 {
   const char *c = s;
   const char *e = s + strlen(s);
-  const char *esc;
+  const char *esc = 0;
   int h;
 
   if(e == s)
     return;
 
-  while(1) {
+  while(c<e) {
     h = *c++;
+
+    if (h & 0x80) {
+      // Start of UTF-8.  But we sometimes have bad UTF-8 (#5909).
+      // So validate and handle bad characters.
+
+      // Number of top bits set indicates the total number of  bytes.
+      const int num_bytes =
+        ((h & 240) == 240) ? 4 :
+        ((h & 224) == 224) ? 3 :
+        ((h & 192) == 192) ? 2 : 0;
+
+      if (!num_bytes) {
+        // Completely invalid sequence, so we replace it with a space.
+        htsbuf_append(hq, s, c - s - 1);
+        htsbuf_append(hq, " ", 1);
+        s=c;
+        continue;
+      } else {
+        // Start of valid UTF-8.
+        if (e - c < num_bytes - 1) {
+          // Invalid sequence - too few characters left in buffer for the sequence.
+          // Append what we already have accumulated and ignore remaining characters.
+          htsbuf_append(hq, s, c - s - 1);
+          break;
+        } else {
+          // We should probably check each character in the range is also valid.
+          htsbuf_append(hq, s, c - s - 1);
+          htsbuf_append(hq, c-1, num_bytes);
+          s=c-1;
+          s+=num_bytes;
+          c=s;
+          continue;
+        }
+      }
+    }
 
     switch(h) {
     case '<':  esc = "&lt;";   break;
@@ -510,23 +545,33 @@ void
 htsbuf_append_and_escape_jsonstr(htsbuf_queue_t *hq, const char *str)
 {
   const char *s = str;
+  /* `\uXXXX` is 6 chars; +1 for the null terminator snprintf
+   * writes. Sized exactly so a future format-string change
+   * trips a compiler warning rather than silently fitting. */
+  char esc[7];
 
   htsbuf_append(hq, "\"", 1);
 
-  while(*s != 0) {
-    if(*s == '"' || *s == '\\' || *s == '\n' || *s == '\r' || *s == '\t') {
+  while (*s != 0) {
+    unsigned char c = (unsigned char)*s;
+    if (c == '"' || c == '\\' || c < 0x20) {
       htsbuf_append(hq, str, s - str);
 
-      if(*s == '"')
-	htsbuf_append(hq, "\\\"", 2);
-      else if(*s == '\n') 
-	htsbuf_append(hq, "\\n", 2);
-      else if(*s == '\r') 
-	htsbuf_append(hq, "\\r", 2);
-      else if(*s == '\t') 
-	htsbuf_append(hq, "\\t", 2);
-      else
-	htsbuf_append(hq, "\\\\", 2);
+      switch (c) {
+      case '"':  htsbuf_append(hq, "\\\"", 2); break;
+      case '\\': htsbuf_append(hq, "\\\\", 2); break;
+      case '\b': htsbuf_append(hq, "\\b",  2); break;
+      case '\f': htsbuf_append(hq, "\\f",  2); break;
+      case '\n': htsbuf_append(hq, "\\n",  2); break;
+      case '\r': htsbuf_append(hq, "\\r",  2); break;
+      case '\t': htsbuf_append(hq, "\\t",  2); break;
+      default:
+        /* Any remaining 0x00-0x1F control byte. RFC 8259 §7
+         * mandates \uXXXX for these. */
+        snprintf(esc, sizeof(esc), "\\u%04x", c);
+        htsbuf_append(hq, esc, 6);
+        break;
+      }
       s++;
       str = s;
     } else {

@@ -82,8 +82,8 @@ thread_wrapper(void *p)
   sigaddset(&set, SIGQUIT);
   pthread_sigmask(SIG_UNBLOCK, &set, NULL);
 
-  signal(SIGTERM, doexit);
-  signal(SIGQUIT, doquit);
+  tvh_signal(SIGTERM, doexit);
+  tvh_signal(SIGQUIT, doquit);
 
   /* Run */
   tvhtrace(LS_THREAD, "created thread %ld [%s / %p(%p)]",
@@ -189,7 +189,7 @@ static void tvh_mutex_add_to_list(tvh_mutex_t *mutex, const char *filename, int 
 static void tvh_mutex_check_interval(tvh_mutex_t *mutex)
 {
   if (tvh_thread_debug > 10000) {
-    int64_t ms = (tvh_thread_debug - 10000) * 1000;
+    int64_t ms = ((int64_t)tvh_thread_debug - 10000) * 1000;
     int64_t diff = getfastmonoclock() - mutex->tstamp;
     if (diff > ms)
       tvhdbg(LS_THREAD, "mutex %p at %s:%d took %lldms",
@@ -430,6 +430,14 @@ int tvh_cond_timedwait_ts(tvh_cond_t *cond, tvh_mutex_t *mutex, struct timespec 
   return r;
 }
 
+int tvh_signal(int signal, void (*handler) (int))
+{
+  struct sigaction action;
+  memset(&action, 0, sizeof(action));
+  action.sa_handler = handler;
+  return sigaction(signal, &action, NULL);
+}
+
 void
 tvh_mutex_not_held(const char *file, int line)
 {
@@ -462,6 +470,8 @@ static void tvh_thread_deadlock_write(htsbuf_queue_t *q)
       break;
     tvhdbg(LS_THREAD, "%s", s2);
   }
+  if (fd != fd_stderr) close(fd);
+  free(s);
 }
 #endif
 

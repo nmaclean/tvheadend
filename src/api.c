@@ -46,6 +46,7 @@ api_register ( const api_hook_t *hook )
   t = RB_INSERT_SORTED(&api_hook_tree, api_skel, link, ah_cmp);
   if (t) {
     tvherror(LS_API, "trying to re-register subsystem");
+    free(api_skel);
   } else {
     SKEL_USED(api_skel);
   }
@@ -67,6 +68,7 @@ api_exec ( access_t *perm, const char *subsystem,
   api_hook_t h;
   api_link_t *ah, skel;
   const char *op;
+  uint32_t access;
 
   /* Args and response must be set */
   if (!args || !resp || !subsystem)
@@ -84,7 +86,11 @@ api_exec ( access_t *perm, const char *subsystem,
     return ENOSYS; // TODO: is this really the right error code?
   }
 
-  if (access_verify2(perm, ah->hook->ah_access))
+  access = ah->hook->ah_access;
+  if ((access & ACCESS_NO_EMPTY_ARGS) != 0 && htsmsg_is_empty(args))
+    return EPERM;
+
+  if (access_verify2(perm, access & ~ACCESS_INTERNAL))
     return EPERM;
 
   /* Extract method */
@@ -108,6 +114,22 @@ api_serverinfo
   if (tvheadend_webroot)
     htsmsg_add_str(*resp, "webroot",      tvheadend_webroot);
   htsmsg_add_msg(*resp, "capabilities", tvheadend_capabilities_list(1));
+  /* The build date, which the classic about.html page also shows to
+   * web interface users. */
+  if (!access_verify2(perm, ACCESS_WEB_INTERFACE))
+    htsmsg_add_str(*resp, "build_timestamp", build_timestamp);
+  return 0;
+}
+
+/* The configure output, which the classic about.html page shows to
+ * admins. It has a call of its own, so serverinfo stays small.
+ * API version 20. */
+static int
+api_serverinfo_build
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  *resp = htsmsg_create_map();
+  htsmsg_add_str(*resp, "build_config", build_config_str);
   return 0;
 }
 
@@ -127,6 +149,7 @@ void api_init ( void )
 {
   static api_hook_t h[] = {
     { "serverinfo", ACCESS_ANONYMOUS, api_serverinfo, NULL },
+    { "serverinfo/build", ACCESS_ADMIN, api_serverinfo_build, NULL },
     { "pathlist", ACCESS_ANONYMOUS, api_pathlist, NULL },
     { NULL, 0, NULL, NULL }
   };
@@ -141,6 +164,7 @@ void api_init ( void )
   api_service_init();
   api_channel_init();
   api_bouquet_init();
+  api_ratinglabel_init();
   api_epg_init();
   api_epggrab_init();
   api_status_init();

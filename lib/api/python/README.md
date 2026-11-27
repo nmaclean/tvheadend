@@ -1,6 +1,6 @@
 tvh-json.py
 =================================
-(c) 2017 Tvheadend Foundation CIC
+(c) 2017-2020 Tvheadend Project (https://tvheadend.org)
 
 The json import / export tool written in the python language.
 
@@ -19,7 +19,7 @@ Environment variables
 
 Name          | Description
 --------------|--------------------------------------------
-TVH_URL_API   | URL like http://localhost:9981/api
+TVH_API_URL   | URL like http://localhost:9981/api
 TVH_USER      | username for HTTP API
 TVH_PASS      | password for HTTP API
 
