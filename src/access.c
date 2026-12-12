@@ -42,6 +42,7 @@ static int passwd_verify2(const char *username, verify_callback_t verify, void *
                           const char *username2, const char *passwd2);
 static void access_ticket_destroy(access_ticket_t *at);
 static void access_ticket_timeout(void *aux);
+static const char *access_get_prefix(struct access_ipmask_queue *ais);
 
 /**
  *
@@ -128,13 +129,13 @@ access_ticket_create(const char *resource, access_t *a)
       return at->at_id;
   }
 
-  at = calloc(1, sizeof(access_ticket_t));
+  at = tvh_calloc(1, sizeof(access_ticket_t));
 
   uuid_random(buf, sizeof(buf));
   bin2hex(id, sizeof(id), buf, sizeof(buf));
 
-  at->at_id = strdup(id);
-  at->at_resource = strdup(resource);
+  at->at_id = tvh_strdup(id);
+  at->at_resource = tvh_strdup(resource);
 
   at->at_access = access_copy(a);
   at->at_timer.mti_expire = mclk() + lifetime;
@@ -262,18 +263,18 @@ access_compare(access_t *a, access_t *b)
 access_t *
 access_copy(access_t *src)
 {
-  access_t *dst = malloc(sizeof(*dst));
+  access_t *dst = tvh_malloc(sizeof(*dst));
   *dst = *src;
   if (src->aa_username)
-    dst->aa_username = strdup(src->aa_username);
+    dst->aa_username = tvh_strdup(src->aa_username);
   if (src->aa_representative)
-    dst->aa_representative = strdup(src->aa_representative);
+    dst->aa_representative = tvh_strdup(src->aa_representative);
   if (src->aa_lang)
-    dst->aa_lang = strdup(src->aa_lang);
+    dst->aa_lang = tvh_strdup(src->aa_lang);
   if (src->aa_lang_ui)
-    dst->aa_lang_ui = strdup(src->aa_lang_ui);
+    dst->aa_lang_ui = tvh_strdup(src->aa_lang_ui);
   if (src->aa_theme)
-    dst->aa_theme = strdup(src->aa_theme);
+    dst->aa_theme = tvh_strdup(src->aa_theme);
   if (src->aa_profiles)
     dst->aa_profiles = htsmsg_copy(src->aa_profiles);
   if (src->aa_dvrcfgs)
@@ -291,7 +292,7 @@ access_copy(access_t *src)
   if (src->aa_chtags_exclude)
     dst->aa_chtags_exclude = htsmsg_copy(src->aa_chtags_exclude);
   if (src->aa_auth)
-    dst->aa_auth = strdup(src->aa_auth);
+    dst->aa_auth = tvh_strdup(src->aa_auth);
   dst->aa_xmltv_output_format = src->aa_xmltv_output_format;
   dst->aa_htsp_output_format = src->aa_htsp_output_format;
   dst->aa_default_tab = src->aa_default_tab;
@@ -542,7 +543,7 @@ access_dump_a(access_t *a)
  */
 static access_t *access_alloc(void)
 {
-  access_t *a = calloc(1, sizeof(access_t));
+  access_t *a = tvh_calloc(1, sizeof(access_t));
   a->aa_uilevel = -1;
   a->aa_uilevel_nochange = -1;
   return a;
@@ -680,7 +681,7 @@ access_update(access_t *a, access_entry_t *ae)
   if (ae->ae_change_theme) {
     free(a->aa_theme);
     if (ae->ae_theme && ae->ae_theme[0])
-      a->aa_theme = strdup(ae->ae_theme);
+      a->aa_theme = tvh_strdup(ae->ae_theme);
     else
       a->aa_theme = NULL;
   }
@@ -713,7 +714,7 @@ access_set_lang_ui(access_t *a)
     if ((s = config_get_language_ui()) != NULL)
       a->aa_lang_ui = lang_code_user(s);
     if (a->aa_lang)
-      a->aa_lang_ui = strdup(a->aa_lang);
+      a->aa_lang_ui = tvh_strdup(a->aa_lang);
   }
   if (a->aa_uilevel < 0)
     a->aa_uilevel = config.uilevel;
@@ -722,37 +723,18 @@ access_set_lang_ui(access_t *a)
 }
 
 /**
- *
+ * Apply the enabled entries that match the username and the address,
+ * in their order. With no username only the "*" entries match. When
+ * matched is given, a short description of each applied entry is
+ * added to it.
  */
-access_t *
-access_get(struct sockaddr_storage *src, const char *username, verify_callback_t verify, void *aux)
+static void
+access_apply_entries(access_t *a, struct sockaddr_storage *src,
+                     const char *username, int nouser, htsmsg_t *matched)
 {
-  access_t *a = access_alloc();
   access_entry_t *ae;
-  int nouser = tvh_str_default(username, NULL) == NULL;
-  char *s;
-
-  if (!access_noacl && access_ip_blocked(src))
-    return a;
-
-  if (!passwd_verify(a, username, verify, aux)) {
-    a->aa_username = strdup(username);
-    a->aa_representative = strdup(username);
-    if(!passwd_verify2(username, verify, aux,
-                       superuser_username, superuser_password))
-      return access_full(a);
-  } else {
-    s = alloca(50);
-    tcp_get_str_from_ip(src, s, 50);
-    a->aa_representative = strdup(s);
-    if(!passwd_verify2(username, verify, aux,
-                       superuser_username, superuser_password))
-      return access_full(a);
-    username = NULL;
-  }
-
-  if (access_noacl)
-    return access_full(a);
+  htsmsg_t *e;
+  char ubuf[UUID_HEX_SIZE];
 
   TAILQ_FOREACH(ae, &access_entries, ae_link) {
 
@@ -772,6 +754,17 @@ access_get(struct sockaddr_storage *src, const char *username, verify_callback_t
       a->aa_match = 1;
 
     access_update(a, ae);
+
+    if (matched) {
+      e = htsmsg_create_map();
+      htsmsg_add_str(e, "uuid", idnode_uuid_as_str(&ae->ae_id, ubuf));
+      htsmsg_add_str(e, "username", ae->ae_username ?: "");
+      htsmsg_add_str(e, "prefix", access_get_prefix(&ae->ae_ipmasks));
+      htsmsg_add_str(e, "comment", ae->ae_comment ?: "");
+      /* An entry that changes the rights but gives none clears them */
+      htsmsg_add_bool(e, "reset", ae->ae_change_rights && !ae->ae_rights);
+      htsmsg_add_msg(matched, NULL, e);
+    }
   }
 
   /* Username was not matched - no access */
@@ -783,10 +776,245 @@ access_get(struct sockaddr_storage *src, const char *username, verify_callback_t
   }
 
   access_set_lang_ui(a);
+}
+
+/**
+ *
+ */
+access_t *
+access_get(struct sockaddr_storage *src, const char *username, verify_callback_t verify, void *aux)
+{
+  access_t *a = access_alloc();
+  int nouser = tvh_str_default(username, NULL) == NULL;
+  char *s;
+
+  if (!access_noacl && access_ip_blocked(src))
+    return a;
+
+  if (!passwd_verify(a, username, verify, aux)) {
+    a->aa_username = tvh_strdup(username);
+    a->aa_representative = tvh_strdup(username);
+    if(!passwd_verify2(username, verify, aux,
+                       superuser_username, superuser_password))
+      return access_full(a);
+  } else {
+    s = alloca(50);
+    tcp_get_str_from_ip(src, s, 50);
+    a->aa_representative = tvh_strdup(s);
+    if(!passwd_verify2(username, verify, aux,
+                       superuser_username, superuser_password))
+      return access_full(a);
+    username = NULL;
+  }
+
+  if (access_noacl)
+    return access_full(a);
+
+  access_apply_entries(a, src, username, nouser, NULL);
 
   if (tvhtrace_enabled())
     access_dump_a(a);
   return a;
+}
+
+/*
+ * Channel number as the user sees it, 3 or 3.2
+ */
+static void
+access_check_chnum(htsmsg_t *m, const char *key, int64_t chnum)
+{
+  char buf[32];
+  uint32_t minor = channel_get_minor(chnum);
+
+  if (minor)
+    snprintf(buf, sizeof(buf), "%u.%u", channel_get_major(chnum), minor);
+  else
+    snprintf(buf, sizeof(buf), "%u", channel_get_major(chnum));
+  htsmsg_add_str(m, key, buf);
+}
+
+/*
+ * Names of the channel tags in a list of uuids
+ */
+static void
+access_check_tags(htsmsg_t *m, const char *key, htsmsg_t *uuids)
+{
+  htsmsg_t *l;
+  htsmsg_field_t *f;
+  const channel_tag_t *ct;
+
+  if (!uuids)
+    return;
+  l = htsmsg_create_list();
+  HTSMSG_FOREACH(f, uuids) {
+    ct = channel_tag_find_by_uuid(htsmsg_field_get_str(f) ?: "");
+    if (ct)
+      htsmsg_add_str(l, NULL, ct->ct_name ?: "");
+  }
+  htsmsg_add_msg(m, key, l);
+}
+
+/*
+ * Names of the streaming profiles in a list of uuids
+ */
+static void
+access_check_profiles(htsmsg_t *m, htsmsg_t *uuids)
+{
+  htsmsg_t *l;
+  htsmsg_field_t *f;
+  profile_t *pro;
+
+  if (!uuids)
+    return;
+  l = htsmsg_create_list();
+  HTSMSG_FOREACH(f, uuids) {
+    pro = profile_find_by_uuid(htsmsg_field_get_str(f) ?: "");
+    if (pro)
+      htsmsg_add_str(l, NULL, profile_get_name(pro));
+  }
+  htsmsg_add_msg(m, "profile", l);
+}
+
+/*
+ * Names of the DVR profiles in a list of uuids
+ */
+static void
+access_check_dvr_configs(htsmsg_t *m, htsmsg_t *uuids)
+{
+  htsmsg_t *l;
+  htsmsg_field_t *f;
+  const dvr_config_t *cfg;
+
+  if (!uuids)
+    return;
+  l = htsmsg_create_list();
+  HTSMSG_FOREACH(f, uuids) {
+    cfg = dvr_config_find_by_uuid(htsmsg_field_get_str(f) ?: "");
+    if (cfg)
+      htsmsg_add_str(l, NULL, cfg->dvr_config_name ?: "");
+  }
+  htsmsg_add_msg(m, "dvr_config", l);
+}
+
+/*
+ * A channel has to be inside every range, so they narrow down to one
+ */
+static void
+access_check_chrange(htsmsg_t *m, const access_t *a)
+{
+  int64_t chmin = 0;
+  int64_t chmax = INT64_MAX;
+  int i;
+
+  if (!a->aa_chrange)
+    return;
+  for (i = 0; i < a->aa_chrange_count; i += 2) {
+    chmin = MAX(chmin, a->aa_chrange[i]);
+    chmax = MIN(chmax, a->aa_chrange[i+1]);
+  }
+  access_check_chnum(m, "channel_min", chmin);
+  access_check_chnum(m, "channel_max", chmax);
+}
+
+/*
+ * The rights with the ids that the access entry class uses
+ */
+static void
+access_check_rights(htsmsg_t *m, uint32_t r)
+{
+  htsmsg_t *l;
+
+  htsmsg_add_bool(m, "webui", (r & ACCESS_WEB_INTERFACE) != 0);
+  htsmsg_add_bool(m, "admin", (r & ACCESS_ADMIN) != 0);
+  l = htsmsg_create_list();
+  if (r & ACCESS_STREAMING)
+    htsmsg_add_str(l, NULL, "basic");
+  if (r & ACCESS_ADVANCED_STREAMING)
+    htsmsg_add_str(l, NULL, "advanced");
+  if (r & ACCESS_HTSP_STREAMING)
+    htsmsg_add_str(l, NULL, "htsp");
+  htsmsg_add_msg(m, "streaming", l);
+  l = htsmsg_create_list();
+  if (r & ACCESS_RECORDER)
+    htsmsg_add_str(l, NULL, "basic");
+  if (r & ACCESS_HTSP_RECORDER)
+    htsmsg_add_str(l, NULL, "htsp");
+  if (r & ACCESS_ALL_RECORDER)
+    htsmsg_add_str(l, NULL, "all");
+  if (r & ACCESS_ALL_RW_RECORDER)
+    htsmsg_add_str(l, NULL, "all_rw");
+  if (r & ACCESS_FAILED_RECORDER)
+    htsmsg_add_str(l, NULL, "failed");
+  htsmsg_add_msg(m, "dvr", l);
+  htsmsg_add_bool(m, "htsp_anonymize", (r & ACCESS_HTSP_ANONYMIZE) != 0);
+}
+
+/*
+ * Does the username have an enabled password entry with a password?
+ * Without one the login itself fails, as passwd_verify2() refuses an
+ * entry that has no password set.
+ */
+static int
+access_check_password(const char *username)
+{
+  const passwd_entry_t *pw;
+
+  TAILQ_FOREACH(pw, &passwd_entries, pw_link)
+    if (pw->pw_enabled && pw->pw_password &&
+        !strcmp(pw->pw_username ?: "", username))
+      return 1;
+  return 0;
+}
+
+/**
+ * What a login with this username from this address gets, as if the
+ * password was right. Admins use it to see the combined result of the
+ * access entries. It needs no password and returns none.
+ * Call with global_lock held.
+ */
+htsmsg_t *
+access_check(struct sockaddr_storage *src, const char *username)
+{
+  htsmsg_t *m = htsmsg_create_map();
+  htsmsg_t *matched = htsmsg_create_list();
+  access_t *a = access_alloc();
+  const char *result = "entries";
+  int nouser = tvh_str_default(username, NULL) == NULL;
+
+  if (!access_noacl && access_ip_blocked(src)) {
+    result = "blocked";
+  } else if (!nouser && !strempty(superuser_username) && superuser_password &&
+             !strcmp(username, superuser_username)) {
+    result = "superuser";
+    access_full(a);
+  } else if (access_noacl) {
+    result = "noacl";
+    access_full(a);
+  } else {
+    if (!nouser) {
+      htsmsg_add_bool(m, "password", access_check_password(username));
+      a->aa_username = strdup(username);
+    }
+    access_apply_entries(a, src, nouser ? NULL : username, nouser, matched);
+    htsmsg_add_bool(m, "match", a->aa_match);
+  }
+  htsmsg_add_str(m, "result", result);
+  htsmsg_add_msg(m, "entries", matched);
+
+  access_check_rights(m, a->aa_rights);
+  if (a->aa_uilevel >= 0)
+    htsmsg_add_s32(m, "uilevel", a->aa_uilevel);
+  access_check_profiles(m, a->aa_profiles);
+  access_check_dvr_configs(m, a->aa_dvrcfgs);
+  access_check_chrange(m, a);
+  access_check_tags(m, "channel_tag", a->aa_chtags);
+  access_check_tags(m, "channel_tag_exclude", a->aa_chtags_exclude);
+  htsmsg_add_u32(m, "conn_limit", a->aa_conn_limit);
+  htsmsg_add_u32(m, "conn_limit_streaming", a->aa_conn_limit_streaming);
+  htsmsg_add_u32(m, "conn_limit_dvr", a->aa_conn_limit_dvr);
+
+  access_destroy(a);
+  return m;
 }
 
 /**
@@ -798,8 +1026,8 @@ access_get_by_username(const char *username)
   access_t *a = access_alloc();
   access_entry_t *ae;
 
-  a->aa_username = strdup(username);
-  a->aa_representative = strdup(username);
+  a->aa_username = tvh_strdup(username);
+  a->aa_representative = tvh_strdup(username);
 
   if(access_noacl)
     return access_full(a);
@@ -834,7 +1062,7 @@ access_get_by_addr(struct sockaddr_storage *src)
   char buf[50];
 
   tcp_get_str_from_ip(src, buf, sizeof(buf));
-  a->aa_representative = strdup(buf);
+  a->aa_representative = tvh_strdup(buf);
 
   if(access_noacl)
     return access_full(a);
@@ -896,11 +1124,11 @@ access_set_prefix_default(struct access_ipmask_queue *ais)
 {
   access_ipmask_t *ai;
 
-  ai = calloc(1, sizeof(access_ipmask_t));
+  ai = tvh_calloc(1, sizeof(access_ipmask_t));
   ai->ai_family = AF_INET6;
   TAILQ_INSERT_HEAD(ais, ai, ai_link);
 
-  ai = calloc(1, sizeof(access_ipmask_t));
+  ai = tvh_calloc(1, sizeof(access_ipmask_t));
   ai->ai_family = AF_INET;
   TAILQ_INSERT_HEAD(ais, ai, ai_link);
 }
@@ -971,7 +1199,7 @@ access_set_prefix(struct access_ipmask_queue *ais, const char *prefix, int dflt)
 
   while (tok != NULL) {
     if (ai == NULL)
-      ai = calloc(1, sizeof(access_ipmask_t));
+      ai = tvh_calloc(1, sizeof(access_ipmask_t));
 
     if (strlen(tok) > sizeof(buf) - 1 || *tok == '\0')
       goto fnext;
@@ -1104,7 +1332,7 @@ access_entry_create(const char *uuid, htsmsg_t *conf)
 
   lock_assert(&global_lock);
 
-  ae = calloc(1, sizeof(access_entry_t));
+  ae = tvh_calloc(1, sizeof(access_entry_t));
 
   if (idnode_insert(&ae->ae_id, uuid, &access_entry_class, 0)) {
     if (uuid)
@@ -1152,9 +1380,9 @@ access_entry_create(const char *uuid, htsmsg_t *conf)
   }
 
   if (ae->ae_username == NULL)
-    ae->ae_username = strdup("*");
+    ae->ae_username = tvh_strdup("*");
   if (ae->ae_comment == NULL)
-    ae->ae_comment = strdup("New entry");
+    ae->ae_comment = tvh_strdup("New entry");
   if (TAILQ_FIRST(&ae->ae_ipmasks) == NULL)
     access_set_prefix_default(&ae->ae_ipmasks);
 
@@ -2099,7 +2327,7 @@ passwd_entry_create(const char *uuid, htsmsg_t *conf)
 
   lock_assert(&global_lock);
 
-  pw = calloc(1, sizeof(passwd_entry_t));
+  pw = tvh_calloc(1, sizeof(passwd_entry_t));
 
   if (idnode_insert(&pw->pw_id, uuid, &passwd_entry_class, 0)) {
     if (uuid)
@@ -2185,9 +2413,9 @@ passwd_entry_class_password_set(void *o, const void *v)
     snprintf(buf, sizeof(buf), "TVHeadend-Hide-%s", (const char *)v ?: "");
     base64_encode(result, sizeof(result), (uint8_t *)buf, strlen(buf));
     free(pw->pw_password2);
-    pw->pw_password2 = strdup(result);
+    pw->pw_password2 = tvh_strdup(result);
     free(pw->pw_password);
-    pw->pw_password = strdup((const char *)v ?: "");
+    pw->pw_password = tvh_strdup((const char *)v ?: "");
     return 1;
   }
   return 0;
@@ -2207,9 +2435,9 @@ passwd_entry_class_password2_set(void *o, const void *v)
         l = 0;
       result[l] = '\0';
       free(pw->pw_password);
-      pw->pw_password = strdup(result + 15);
+      pw->pw_password = tvh_strdup(result + 15);
       free(pw->pw_password2);
-      pw->pw_password2 = strdup((const char *)v);
+      pw->pw_password2 = tvh_strdup((const char *)v);
       return 1;
     }
   }
@@ -2378,7 +2606,7 @@ ipblock_entry_create(const char *uuid, htsmsg_t *conf)
 
   lock_assert(&global_lock);
 
-  ib = calloc(1, sizeof(ipblock_entry_t));
+  ib = tvh_calloc(1, sizeof(ipblock_entry_t));
 
   TAILQ_INIT(&ib->ib_ipmasks);
 
@@ -2555,7 +2783,7 @@ access_init(int createdefault, int noacl)
     ae = access_entry_create(NULL, NULL);
 
     free(ae->ae_comment);
-    ae->ae_comment = strdup(ACCESS_DEFAULT_COMMENT);
+    ae->ae_comment = tvh_strdup(ACCESS_DEFAULT_COMMENT);
 
     ae->ae_enabled        = 1;
     ae->ae_change_rights  = 1;
@@ -2583,7 +2811,7 @@ access_init(int createdefault, int noacl)
 
   if((m = hts_settings_load("superuser")) != NULL) {
     s = htsmsg_get_str(m, "username");
-    superuser_username = s ? strdup(s) : NULL;
+    superuser_username = s ? tvh_strdup(s) : NULL;
     /* Prefer the obfuscated form (password2, the same reversible "TVHeadend-
      * Hide-" base64 scheme used for normal user accounts); fall back to a
      * plaintext password so existing superuser files keep working. */
@@ -2599,7 +2827,7 @@ access_init(int createdefault, int noacl)
     }
     if (superuser_password == NULL) {
       s = htsmsg_get_str(m, "password");
-      superuser_password = s ? strdup(s) : NULL;
+      superuser_password = s ? tvh_strdup(s) : NULL;
     }
     htsmsg_destroy(m);
   }

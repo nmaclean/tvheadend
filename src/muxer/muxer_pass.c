@@ -330,6 +330,13 @@ pass_muxer_pat_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
 
   pm = (pass_muxer_t*)mt->mt_opaque;
 
+  /* The PMT PID of the service is not known yet (a service that was never
+   * scanned: its PMT is found while it starts): no PAT - one that points
+   * nowhere makes a receiver wait for a PMT that never comes, also after
+   * the right PAT follows with the same version */
+  if (pm->pm_pmt_pid == 0 || pm->pm_pmt_pid >= 0x1fff)
+    return;
+
   memcpy(out, buf, 5 + 3);
 
   out[1] = 0x80;
@@ -633,7 +640,7 @@ pass_muxer_eit_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
 
   /* TODO: set free_CA_mode bit to zero */
 
-  sbuf = malloc(len + 4);
+  sbuf = tvh_malloc(len + 4);
   memcpy(sbuf, buf, len);
   sbuf[3] = pm->pm_dst_sid >> 8;
   sbuf[4] = pm->pm_dst_sid;
@@ -818,7 +825,7 @@ pass_muxer_open_stream(muxer_t *m, int fd)
   pm->pm_off      = 0;
   pm->pm_ofd      = fd;
   pm->pm_seekable = 0;
-  pm->pm_filename = strdup("Live stream");
+  pm->pm_filename = tvh_strdup("Live stream");
 
   return pass_muxer_open2(pm);
 }
@@ -853,7 +860,7 @@ pass_muxer_open_file(muxer_t *m, const char *filename)
   pm->pm_off      = 0;
   pm->pm_seekable = 1;
   pm->pm_ofd      = fd;
-  pm->pm_filename = strdup(filename);
+  pm->pm_filename = tvh_strdup(filename);
 
   return pass_muxer_open2(pm);
 }
@@ -1131,7 +1138,7 @@ pass_muxer_create(const muxer_config_t *m_cfg,
   if(m_cfg->m_type != MC_PASS && m_cfg->m_type != MC_RAW)
     return NULL;
 
-  pm = calloc(1, sizeof(pass_muxer_t));
+  pm = tvh_calloc(1, sizeof(pass_muxer_t));
   pm->m_open_stream  = pass_muxer_open_stream;
   pm->m_open_file    = pass_muxer_open_file;
   pm->m_init         = pass_muxer_init;

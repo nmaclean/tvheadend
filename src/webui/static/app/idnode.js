@@ -401,8 +401,16 @@ tvheadend.IdNodeField = function(conf)
             }
         }
 
+        /* a value is text, never markup: names come from the broadcast
+         * (an empty one as the column model shows it) */
         if (!st)
-            return null;
+            return function(v) {
+                if (v && v.push)
+                    v = v.join(',');
+                if (typeof v === 'string')
+                    return v.length ? tvheadend.htmlEncode(v) : '&#160;';
+                return v;
+            };
 
         return function(v) {
             if (st && st instanceof Ext.data.JsonStore) {
@@ -421,7 +429,7 @@ tvheadend.IdNodeField = function(conf)
                 t.sort();
                 v = t.join(',');
             }
-            return v;
+            return typeof v === 'string' ? tvheadend.htmlEncode(v) : v;
         };
     };
 
@@ -1210,7 +1218,7 @@ tvheadend.idnode_editor = function(_uilevel, item, conf)
                                 form.setValues(node);
                             },
                             failure: function(response) {
-                                Ext.MessageBox.alert(_('Apply'), _('Cannot apply') + ': ' + response.responseText + '!');
+                                Ext.MessageBox.alert(_('Apply'), _('Cannot apply') + ': ' + tvheadend.htmlEncode(response.responseText) + '!');
                                 form.reset();
                             }
                         });
@@ -1401,7 +1409,7 @@ tvheadend.idnode_create = function(conf, onlyDefault, cloneValues)
                     if (d) {
                         d = tvheadend.idnode_filter_fields(d, conf.select.list || null);
                         pclass = r.get(conf.select.valueField);
-                        win.setTitle(String.format(_('Add {0}'), s.lastSelectionText));
+                        win.setTitle(String.format(_('Add {0}'), tvheadend.htmlEncode(s.lastSelectionText)));
                         panel.remove(s);
                         tvheadend.idnode_editor_form(uilevel, d, r.json, panel, { create: true, showpwd: true, forms: conf.forms });
                         if (cloneValues)
@@ -1555,7 +1563,7 @@ tvheadend.idnode_create = function(conf, onlyDefault, cloneValues)
                             form.setValues(node);
                         },
                         failure: function(response) {
-                            Ext.MessageBox.confirm(_('Apply'), _('Cannot apply') + ': ' + response.responseText + '!');
+                            Ext.MessageBox.confirm(_('Apply'), _('Cannot apply') + ': ' + tvheadend.htmlEncode(response.responseText) + '!');
                             form.reset();
                         }
                     });

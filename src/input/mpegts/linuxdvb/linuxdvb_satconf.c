@@ -18,6 +18,7 @@
  */
 
 #include "tvheadend.h"
+#include "access.h"
 #include "linuxdvb_private.h"
 #include "settings.h"
 
@@ -197,7 +198,7 @@ linuxdvb_satconf_class_orbitalpos_set
       lse = linuxdvb_satconf_ele_create0(NULL, NULL, ls);
       if (lse->lse_name == NULL) {
         snprintf(buf, sizeof(buf), "Position #%i", c + 1);
-        lse->lse_name = strdup(buf);
+        lse->lse_name = tvh_strdup(buf);
       }
       c++;
     }
@@ -245,6 +246,7 @@ CLASS_DOC(linuxdvb_satconf) /* Referenced by multiple classes. */
 const idclass_t linuxdvb_satconf_class =
 {
   .ic_class      = "linuxdvb_satconf",
+  .ic_perm_def   = ACCESS_ADMIN,
   .ic_caption    = N_("DVB-S Satellite Configuration"),
   .ic_event      = "linuxdvb_satconf",
   .ic_get_title  = linuxdvb_satconf_class_get_title,
@@ -1215,7 +1217,7 @@ linuxdvb_satconf_create
   lst = linuxdvb_satconf_type_find(type);
   assert(lst);
   
-  linuxdvb_satconf_t *ls = calloc(1, sizeof(linuxdvb_satconf_t));
+  linuxdvb_satconf_t *ls = tvh_calloc(1, sizeof(linuxdvb_satconf_t));
   ls->ls_frontend = (mpegts_input_t*)lfe;
   ls->ls_type     = lst->type;
   TAILQ_INIT(&ls->ls_elements);
@@ -1527,6 +1529,7 @@ linuxdvb_satconf_ele_class_active_get ( void *obj )
 const idclass_t linuxdvb_satconf_ele_class =
 {
   .ic_class      = "linuxdvb_satconf_ele",
+  .ic_perm_def   = ACCESS_ADMIN,
   .ic_caption    = N_("Satconf"),
   .ic_doc        = tvh_doc_linuxdvb_satconf_class,
   .ic_event      = "linuxdvb_satconf_ele",
@@ -1636,7 +1639,7 @@ linuxdvb_satconf_ele_create0
   ( const char *uuid, htsmsg_t *conf, linuxdvb_satconf_t *ls )
 {
   htsmsg_t *e;
-  linuxdvb_satconf_ele_t *lse = calloc(1, sizeof(*lse));
+  linuxdvb_satconf_ele_t *lse = tvh_calloc(1, sizeof(*lse));
   if (idnode_insert(&lse->lse_id, uuid, &linuxdvb_satconf_ele_class, 0)) {
     free(lse);
     return NULL;
@@ -1726,6 +1729,7 @@ linuxdvb_diseqc_class_active_get ( void *obj )
 const idclass_t linuxdvb_diseqc_class =
 {
   .ic_class       = "linuxdvb_diseqc",
+  .ic_perm_def    = ACCESS_ADMIN,
   .ic_caption     = N_("DiseqC"),
   .ic_event       = "linuxdvb_diseqc",
   .ic_get_title   = linuxdvb_diseqc_class_get_title,
@@ -1754,7 +1758,7 @@ linuxdvb_diseqc_create0
   }
 
   assert(type != NULL);
-  ld->ld_type    = strdup(type);
+  ld->ld_type    = tvh_strdup(type);
   ld->ld_satconf = parent;
   
   /* Load config */

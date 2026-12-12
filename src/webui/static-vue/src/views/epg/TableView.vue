@@ -110,7 +110,7 @@ import {
 } from './epgTableFilters'
 import { regexEscape } from '@/utils/regexEscape'
 import { applyInMemorySort } from './epgTableSort'
-import { channelNumberCompare } from '@/utils/channelNumberSort'
+import { channelNumberCompare, formatChannelNumber } from '@/utils/channelNumberSort'
 import {
   applyError,
   applyResponse,
@@ -136,7 +136,7 @@ import { useToastNotify } from '@/composables/useToastNotify'
 import type { ColumnDef } from '@/types/column'
 import type { FilterDef, GridResponse, GroupableFieldDef } from '@/types/grid'
 import { apiCall } from '@/api/client'
-import { fmtDate, fmtGroupDate } from '@/utils/formatTime'
+import { DATE_COLUMN_WIDTH, fmtDate, fmtGroupDate } from '@/utils/formatTime'
 
 const { t, tn } = useI18n()
 
@@ -292,8 +292,10 @@ const baseCols: ColumnDef[] = [
     field: 'channelNumber',
     label: '#',
     sortable: true,
-    /* "major.minor" string wire shape — sort numerically. */
+    /* "major.minor" string wire shape — sort numerically; unnumbered
+     * channels (0) sort last and render blank. */
     sortComparator: channelNumberCompare,
+    format: (v) => formatChannelNumber(v),
     minVisible: 'desktop',
     width: 60,
   },
@@ -357,8 +359,7 @@ const baseCols: ColumnDef[] = [
     label: t('Start'),
     sortable: true,
     minVisible: 'phone',
-    /* 170 matches DVR start / stop date formatters. */
-    width: 170,
+    width: DATE_COLUMN_WIDTH,
     format: fmtDate,
   },
   {
@@ -367,7 +368,7 @@ const baseCols: ColumnDef[] = [
     sortable: true,
     minVisible: 'phone',
     phoneOrder: 4,
-    width: 170,
+    width: DATE_COLUMN_WIDTH,
     format: fmtDate,
   },
   {

@@ -327,7 +327,7 @@ tvheadend.renderExtraText = function(value, meta, record) {
         if (!value)
             value = record.data.description;
     }
-  return value;
+  return tvheadend.htmlEncode(value);
 }
 
 tvheadend.displayCategoryIcon = function(value, meta, record, ri, ci, store) {
@@ -347,11 +347,38 @@ tvheadend.contentTypeAction = {
   renderer: tvheadend.displayCategoryIcon,
 };
 
+/* a text of the server - names and EPG texts of the broadcast among them - as
+ * text in HTML, never as markup */
+tvheadend.htmlEncode = function(v) {
+  return v == null ? '' : Ext.util.Format.htmlEncode(String(v));
+};
+
+/* a grid column of texts of the server, an empty one as the column model
+ * shows it */
+tvheadend.renderText = function(v) {
+  if (typeof v === 'string')
+    return v.length ? tvheadend.htmlEncode(v) : '&#160;';
+  return v;
+};
+
+/* the default list template of a combo box, with the text encoded */
+(function() {
+  var initList = Ext.form.ComboBox.prototype.initList;
+  Ext.form.ComboBox.prototype.initList = function() {
+    if (!this.tpl)
+      this.tpl = '<tpl for="."><div class="x-combo-list-item">' +
+                 '{[tvheadend.htmlEncode(values["' + this.displayField + '"])]}' +
+                 '</div></tpl>';
+    return initList.apply(this, arguments);
+  };
+})();
+
 tvheadend.getDisplayTitle = function(title, record) {
   if (!title) return title;
+  title = tvheadend.htmlEncode(title);
   var year = record.data['copyright_year'];
   if (year)
-    title += " (" + year + ")";
+    title += " (" + tvheadend.htmlEncode(year) + ")";
   return title;
 }
 
@@ -359,7 +386,7 @@ tvheadend.getDisplayTitle = function(title, record) {
 // return the string to add to the content.
 tvheadend.sortAndAddArray = function (arr, title) {
   arr.sort();
-  var csv = arr.join(", ");
+  var csv = arr.map(tvheadend.htmlEncode).join(", ");
   if (csv)
     return '<div class="x-epg-meta"><span class="x-epg-prefix">' + title + ':</span><span class="x-epg-desc">' + csv + '</span></div>';
   else
@@ -1302,7 +1329,7 @@ tvheadend.log = function(msg, style) {
     s = style ? '<div style="' + style + '">' : '<div>';
 
     sl = Ext.get('systemlog');
-    e = Ext.DomHelper.append(sl, s + '<pre>' + msg + '</pre></div>');
+    e = Ext.DomHelper.append(sl, s + '<pre>' + tvheadend.htmlEncode(msg) + '</pre></div>');
     e.scrollIntoView('systemlog');
 };
 
@@ -1393,7 +1420,7 @@ tvheadend.RootTabPanel = Ext.extend(Ext.TabPanel, {
         if (!('login' in this.extra)) return;
         this.login = login;
         if (login) {
-            text = _('Logged in as') + ' <b>' + login + '</b>';
+            text = _('Logged in as') + ' <b>' + tvheadend.htmlEncode(login) + '</b>';
             cmd = '(' + _('logout') + ')';
         } else {
             text = _('No verified access');

@@ -274,7 +274,7 @@ static int _epg_object_set_str
   if (!*old && !newstr) return 0;
   if (!*old || !newstr || strcmp(*old, newstr)) {
     free(*old);
-    *old = newstr ? strdup(newstr) : NULL;
+    *old = newstr ? tvh_strdup(newstr) : NULL;
     _epg_object_set_updated(eo);
     save = 1;
   }
@@ -416,7 +416,7 @@ void epg_episode_epnum_deserialize
       !htsmsg_get_u32(m, "p_cnt", &u32))
     num->p_cnt = u32;
   if ((str = htsmsg_get_str(m, "text")))
-    num->text = strdup(str);
+    num->text = tvh_strdup(str);
 }
 
 size_t epg_episode_num_format
@@ -495,6 +495,15 @@ static void _epg_channel_rem_broadcast
   ( channel_t *ch, epg_broadcast_t *ebc, epg_broadcast_t *ebc_new )
 {
   RB_REMOVE(&ch->ch_epg_schedule, ebc, sched_link);
+  /*
+   * The broadcast can outlive its place in the schedule (for example a
+   * recording that is already running keeps its reference, see
+   * dvr_event_replaced()), and it can still be looked up by id. Clear the
+   * stale links so that epg_broadcast_get_next()/get_prev() return NULL
+   * for it instead of following pointers to neighbours that may already
+   * have been freed.
+   */
+  memset(&ebc->sched_link, 0, sizeof(ebc->sched_link));
   if (ch->ch_epg_now  == ebc) ch->ch_epg_now  = NULL;
   if (ch->ch_epg_next == ebc) ch->ch_epg_next = NULL;
   if (ebc_new) {
@@ -504,6 +513,11 @@ static void _epg_channel_rem_broadcast
   }
   _epg_object_putref(ebc);
 }
+
+/* How long a running flag is honoured past the last report from the
+ * stream. The present/following table repeats every few seconds while
+ * the mux is tuned, so a silence this long means it is not. */
+#define EPG_RUNNING_STALE (5*60)
 
 static void _epg_channel_timer_callback ( void *p )
 {
@@ -515,9 +529,19 @@ static void _epg_channel_timer_callback ( void *p )
   /* Clear now/next */
   if ((cur = ch->ch_epg_now)) {
     if (cur->running != EPG_RUNNING_STOP && cur->running != EPG_RUNNING_NOTSET) {
-      /* running? don't do anything */
-      gtimer_arm_rel(&ch->ch_epg_timer, _epg_channel_timer_callback, ch, 2);
-      return;
+      if (cur->running_updated + EPG_RUNNING_STALE > gclk()) {
+        /* running? don't do anything */
+        gtimer_arm_rel(&ch->ch_epg_timer, _epg_channel_timer_callback, ch, 2);
+        return;
+      }
+      /* The flag is only ever changed by the stream, and the stream has
+       * not reported it for a while, so nothing can clear it: the mux is
+       * no longer tuned. Treat the broadcast as stopped. */
+      tvhdebug(LS_EPG, "stale running state on event %u (%s) from %s",
+               cur->id, epg_broadcast_get_title(cur, NULL),
+               channel_get_name(ch, channel_blank_name));
+      cur->running = EPG_RUNNING_STOP;
+      dvr_event_running(cur, EPG_RUNNING_STOP);
     }
     cur->ops->getref(cur);
   }
@@ -784,13 +808,32 @@ static int epg_match_event_fuzzy(epg_broadcast_t *a, epg_broadcast_t *b)
 
 epg_broadcast_t *epg_match_now_next ( channel_t *ch, epg_broadcast_t *ebc )
 {
-  epg_broadcast_t *ret;
+  epg_broadcast_t *cand[4], *ret = NULL, *e;
+  int64_t diff, best = 0;
+  int i;
 
-  if (epg_match_event_fuzzy(ch->ch_epg_now, ebc))
-    ret = ch->ch_epg_now;
-  else if (epg_match_event_fuzzy(ch->ch_epg_next, ebc))
-    ret = ch->ch_epg_next;
-  else
+  /* The now/next pointers stop following the clock while the current
+   * broadcast is flagged running, so also consider the broadcast that
+   * is on air by the clock and the one after it */
+  RB_FOREACH(e, &ch->ch_epg_schedule, sched_link)
+    if (e->stop > gclk()) break;
+  cand[0] = ch->ch_epg_now;
+  cand[1] = ch->ch_epg_next;
+  cand[2] = e;
+  cand[3] = e ? RB_NEXT(e, sched_link) : NULL;
+
+  /* Prefer the candidate whose start time is closest */
+  for (i = 0; i < 4; i++) {
+    e = cand[i];
+    if (e == NULL || !epg_match_event_fuzzy(e, ebc))
+      continue;
+    diff = llabs((int64_t)e->start - (int64_t)ebc->start);
+    if (ret == NULL || diff < best) {
+      ret = e;
+      best = diff;
+    }
+  }
+  if (ret == NULL)
     return NULL;
   /* update eid for further lookups */
   if (ret->dvb_eid != ebc->dvb_eid && ret->dvb_eid == 0 && ebc->dvb_eid)
@@ -832,12 +875,12 @@ epg_set_t *epg_set_broadcast_insert
     return NULL;
   es = epg_set_broadcast_find_by_uri(tree, uri);
   if (!es) {
-    es = malloc(sizeof(*es) + strlen(uri) + 1);
+    es = tvh_malloc(sizeof(*es) + strlen(uri) + 1);
     LIST_INIT(&es->broadcasts);
     strcpy(es->uri, uri);
     RB_INSERT_SORTED(tree, es, set_link, _set_uri_cmp);
   }
-  item = malloc(sizeof(*item));
+  item = tvh_malloc(sizeof(*item));
   item->broadcast = b;
   LIST_INSERT_HEAD(&es->broadcasts, item, item_link);
   return es;
@@ -963,7 +1006,7 @@ static epg_broadcast_t **_epg_broadcast_skel ( void )
 {
   static epg_broadcast_t *skel = NULL;
   if (!skel) {
-    skel = calloc(1, sizeof(epg_broadcast_t));
+    skel = tvh_calloc(1, sizeof(epg_broadcast_t));
     skel->type = EPG_BROADCAST;
     skel->ops  = &_epg_broadcast_ops;
   }
@@ -1174,6 +1217,7 @@ int epg_broadcast_set_running
   ( epg_broadcast_t *broadcast, epg_running_t running )
 {
   int save = 0;
+  broadcast->running_updated = gclk();
   if (running != broadcast->running) {
     broadcast->update_running = running;
     _epg_object_set_updated(broadcast);
@@ -1929,7 +1973,7 @@ epg_broadcast_t *epg_broadcast_deserialize
       *save |= epg_broadcast_set_typed_image(ebc, t, str, &changes);
 
   if ((hm = htsmsg_get_list(m, "genre"))) {
-    epg_genre_list_t *egl = calloc(1, sizeof(epg_genre_list_t));
+    epg_genre_list_t *egl = tvh_calloc(1, sizeof(epg_genre_list_t));
     HTSMSG_FOREACH(f, hm) {
       epg_genre_t genre;
       genre.code = (uint8_t)f->hmf_s64;
@@ -2268,7 +2312,7 @@ int epg_genre_list_add ( epg_genre_list_t *list, epg_genre_t *genre )
   if (!list || !genre || !genre->code) return 0;
   g1 = LIST_FIRST(list);
   if (!g1) {
-    g2 = calloc(1, sizeof(epg_genre_t));
+    g2 = tvh_calloc(1, sizeof(epg_genre_t));
     g2->code = genre->code;
     LIST_INSERT_HEAD(list, g2, link);
   } else {
@@ -2285,7 +2329,7 @@ int epg_genre_list_add ( epg_genre_list_t *list, epg_genre_t *genre )
 
       /* Insert before */
       if (g1->code > genre->code) {
-        g2 = calloc(1, sizeof(epg_genre_t));
+        g2 = tvh_calloc(1, sizeof(epg_genre_t));
         g2->code = genre->code;
         LIST_INSERT_BEFORE(g1, g2, link);
         break;
@@ -2293,7 +2337,7 @@ int epg_genre_list_add ( epg_genre_list_t *list, epg_genre_t *genre )
 
       /* Insert after (end) */
       if (!(g2 = LIST_NEXT(g1, link))) {
-        g2 = calloc(1, sizeof(epg_genre_t));
+        g2 = tvh_calloc(1, sizeof(epg_genre_t));
         g2->code = genre->code;
         LIST_INSERT_AFTER(g1, g2, link);
         break;
@@ -2519,7 +2563,7 @@ _eq_add ( epg_query_t *eq, epg_broadcast_t *e )
   /* More space */
   if (eq->entries == eq->allocated) {
     eq->allocated = MAX(100, eq->allocated + 100);
-    eq->result    = realloc(eq->result, eq->allocated * sizeof(epg_broadcast_t *));
+    eq->result    = tvh_realloc(eq->result, eq->allocated * sizeof(epg_broadcast_t *));
   }
 
   /* Store */
@@ -2672,7 +2716,7 @@ static int _epg_sort_extratext_descending ( const void *a, const void *b, void *
 
 static int _epg_sort_channel_ascending ( const void *a, const void *b, void *eq )
 {
-  char *s1 = strdup(channel_get_name((*(epg_broadcast_t**)a)->channel, ""));
+  char *s1 = tvh_strdup(channel_get_name((*(epg_broadcast_t**)a)->channel, ""));
   const char *s2 =  channel_get_name((*(epg_broadcast_t**)b)->channel, "");
   int r = strcmp(s1, s2);
   free(s1);

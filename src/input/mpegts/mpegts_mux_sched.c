@@ -18,6 +18,7 @@
  */
 
 #include "tvheadend.h"
+#include "access.h"
 #include "input.h"
 #include "input/mpegts/mpegts_mux_sched.h"
 #include "streaming.h"
@@ -110,7 +111,7 @@ mpegts_mux_sched_class_cron_set ( void *p, const void *v )
   if (strcmp(str, mms->mms_cronstr ?: "")) {
     if (!cron_set(&mms->mms_cronjob, str)) {
       free(mms->mms_cronstr);
-      mms->mms_cronstr = strdup(str);
+      mms->mms_cronstr = tvh_strdup(str);
       return 1;
     } else {
       tvhwarn(LS_MUXSCHED, "invalid cronjob spec (%s)", str);
@@ -125,6 +126,7 @@ PROP_DOC(cron)
 const idclass_t mpegts_mux_sched_class =
 {
   .ic_class      = "mpegts_mux_sched",
+  .ic_perm_def   = ACCESS_ADMIN,
   .ic_caption    = N_("DVB Inputs - Mux Schedulers"),
   .ic_event      = "mpegts_mux_sched",
   .ic_doc        = tvh_doc_mpegts_mux_sched_class,
@@ -240,7 +242,7 @@ mpegts_mux_sched_timer ( void *p )
     assert(mms->mms_sub == NULL);
 
     if (!mms->mms_prch)
-      mms->mms_prch = calloc(1, sizeof(*mms->mms_prch));
+      mms->mms_prch = tvh_calloc(1, sizeof(*mms->mms_prch));
     mms->mms_prch->prch_id = mm;
     mms->mms_prch->prch_st = &mms->mms_input;
 

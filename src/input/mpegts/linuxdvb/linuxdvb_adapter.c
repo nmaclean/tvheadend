@@ -18,6 +18,7 @@
  */
 
 #include "tvheadend.h"
+#include "access.h"
 #include "input.h"
 #include "linuxdvb_private.h"
 #include "queue.h"
@@ -140,6 +141,7 @@ caok:
 const idclass_t linuxdvb_adapter_class =
 {
   .ic_class      = "linuxdvb_adapter",
+  .ic_perm_def   = ACCESS_ADMIN,
   .ic_caption    = N_("LinuxDVB adapter"),
   .ic_event      = "linuxdvb_adapter",
   .ic_save       = linuxdvb_adapter_class_save,
@@ -191,7 +193,7 @@ linuxdvb_adapter_create
   char buf[1024];
 
   /* Create */
-  la = calloc(1, sizeof(linuxdvb_adapter_t));
+  la = tvh_calloc(1, sizeof(linuxdvb_adapter_t));
   if (!tvh_hardware_create0((tvh_hardware_t*)la, &linuxdvb_adapter_class,
                             uuid, conf)) {
     /* Note: la variable is freed in tvh_hardware_create0() */
@@ -201,8 +203,8 @@ linuxdvb_adapter_create
   /* Setup */
   sprintf(buf, "%s [%s]", path, name);
   free(la->la_rootpath);
-  la->la_rootpath   = strdup(path);
-  la->la_name       = strdup(buf);
+  la->la_rootpath   = tvh_strdup(path);
+  la->la_name       = tvh_strdup(buf);
   la->la_dvb_number = number;
   /* Callbacks */
   la->la_is_enabled = linuxdvb_adapter_is_enabled;
